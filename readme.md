@@ -107,6 +107,11 @@ Terminus has been tested on these device/build pairs:
 | iPhone 18 Pro (`iPhone19,2`) | 27.0.1 | `24A446` |
 | iPhone Duo (`iPhone19,4`) | 27.1 | `24A94425` |
 
+An additional candidate profile is included for iPad Air 11-inch (M4, Wi-Fi,
+`iPad16,8`) on iPadOS 27.0.1 (`24A446`). Its kernel addresses and ANE geometry
+were derived from the exact kernelcache and `AppleH16ANEInterface`, but it has
+not yet been hardware-validated.
+
 Bringing up a target means deriving its kernel addresses, scratch and copyout
 layout, ANE subtype and plane geometry, then adapting native HWX carriers and
 validating their reads, writes and cleanup on hardware. Derivation records are
@@ -139,6 +144,9 @@ I/O proof and acknowledged bulk session were all verified on the exact build.
 - [libgrabkernel2](https://github.com/alfiecg24/libgrabkernel2) by
   [Alfie CG](https://github.com/alfiecg24) for exact-build kernelcache
   downloading.
+- [OffsetFinder2](https://github.com/c22dev/OffsetFinder2) by
+  [c22dev](https://github.com/c22dev) for exact-build Terminus target-profile
+  and ANE offset derivation.
 - [XPF](https://github.com/opa334/XPF) by opa334.
 - [darksword-kexploit-fun](https://github.com/wh1te4ever/darksword-kexploit-fun)
   by wh1te4ever.

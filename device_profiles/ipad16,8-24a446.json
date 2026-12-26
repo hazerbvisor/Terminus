@@ -1,0 +1,63 @@
+{
+  "addresses": {
+    "bulk_read_ack_control_base": "0xfffffe000b84c150",
+    "bulk_read_ack_data_base": "0xfffffe000b93b1d0",
+    "bulk_read_control_base": "0xfffffe000b84c218",
+    "bulk_read_data_base": "0xfffffe000b93b2cc",
+    "host_vm_info64_control_base": "0xfffffe000b84c128",
+    "host_vm_info64_data_base": "0xfffffe000b93b030",
+    "host_vm_info64_size": "0x1a0",
+    "image_size": "0x4b88000",
+    "scratch_base": "0xfffffe000bb91000",
+    "scratch_size": "0x3000",
+    "static_kernel_base": "0xfffffe000700c000",
+    "text_exec_base": "0xfffffe000ac8c000",
+    "text_exec_probe_size": "0x100000",
+    "trace_ring_base": "0xfffffe000bb4d278",
+    "trace_ring_counter": "0xfffffe000bb65278"
+  },
+  "ane_interface": "com.apple.driver.AppleH16ANEInterface",
+  "build": "24A446",
+  "evidence": {
+    "ane_planar_consumer": "0xfffffe0008d08830",
+    "ane_planar_helper": "0xfffffe0008d1fba0",
+    "ane_planar_immediate_caller": "0xfffffe0008d1e71c",
+    "ane_planar_immediate_stack_frame_size": "0x2b0",
+    "ane_planar_result_planes": [
+      237,
+      238
+    ],
+    "ane_read_post_object_link_offset": "0x2710",
+    "bulk_read_ack_flavor": 5,
+    "bulk_read_ack_count": 12,
+    "bulk_read_count": 4,
+    "bulk_read_flavor": 3,
+    "exact_bind_vector_offset": "0x160",
+    "graphics_data_base": "0xfffffe000bb48850",
+    "graphics_data_size": "0x1ca48",
+    "host_stats_signature": "0xfffffe000ad08cc0",
+    "host_stats_variant": "umull",
+    "hwx_cpu_subtype": 7,
+    "scratch_base": "0xfffffe000bb91000",
+    "scratch_derivation": "final page-aligned 0x3000 bytes of the anonymous writable prelink tail immediately before __LINKINFO; no static code or pointer references",
+    "trace_counter_offset": "0x1ca28",
+    "trace_ring_offset": "0x4a28",
+    "write_max_sink_planes": [
+      93,
+      94
+    ]
+  },
+  "kernel_sha256": "498ab27feb320a13fc9533bf884f403d0da4d228f12a5e45205bd6e0fe7bad63",
+  "kernelcache_im4p_sha256": "df52bde73cacae88d6a3e6a5c8e9558d9f9ff0d728a6106b7f48a4486d457d6e",
+  "machine": "iPad16,8",
+  "notes": [
+    "Decoded from the shared iPad16,8/iPad16,9/iPad16,10/iPad16,11 iPadOS 27.0.1 (24A446) restore IPSW member kernelcache.release.ipad16b.",
+    "Kernel addresses, host_statistics64 cache slots and templates were derived from the exact decoded kernelcache; read/write sink planes and read post-object link offset were derived from its AppleH16ANEInterface kext with OffsetFinder2.",
+    "hwxCPUSubtype 7 is inferred from the iPad16,8 M4 SoC mapping; the ANE kext still contains the 24A446 x26/x24 sink geometry shared with AppleH16ANEInterface on that build.",
+    "Static derivation only: carrier admission, KASLR resolve, read/write/restore proof and cleanup have not been run on hardware."
+  ],
+  "runtime_validated": false,
+  "schema": 1,
+  "status": "candidate",
+  "templates_validated": false
+}

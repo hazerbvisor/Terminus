@@ -30,6 +30,7 @@ def main() -> None:
     profiles = read(KRW / "target_profile.m")
     for machine, build in (
         ("iPad16,1", "24B156"),
+        ("iPad16,8", "24A446"),
         ("iPhone12,1", "24B156"),
         ("iPhone12,3", "24B156"),
         ("iPhone12,8", "24B156"),
