@@ -1,0 +1,60 @@
+workflows:
+  ios-unsigned:
+    name: Terminus iOS (unsigned IPA)
+    max_build_duration: 60
+    instance_type: mac_mini_m2
+    environment:
+      xcode: latest
+      vars:
+        XCODE_PROJECT: "Terminus.xcodeproj"
+        XCODE_SCHEME: "Terminus"
+    triggering:
+      events:
+        - push
+      branch_patterns:
+        - pattern: main
+          include: true
+          source: true
+      cancel_previous_builds: true
+    scripts:
+      - name: Run static audits
+        script: |
+          set -euo pipefail
+          python3 tests/audit_static.py
+          python3 demo/tests/audit_static.py
+      - name: Build unsigned archive
+        script: |
+          set -euo pipefail
+          rm -rf build/ios
+          mkdir -p build/ios
+          xcodebuild \
+            -project "$CM_BUILD_DIR/$XCODE_PROJECT" \
+            -scheme "$XCODE_SCHEME" \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination "generic/platform=iOS" \
+            -archivePath "$CM_BUILD_DIR/build/ios/Terminus.xcarchive" \
+            -derivedDataPath "$CM_BUILD_DIR/build/DerivedData" \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_ALLOWED=NO \
+            DEVELOPMENT_TEAM="" \
+            PROVISIONING_PROFILE_SPECIFIER="" \
+            clean archive
+      - name: Package unsigned IPA
+        script: |
+          set -euo pipefail
+          APP="$CM_BUILD_DIR/build/ios/Terminus.xcarchive/Products/Applications/Terminus.app"
+          test -d "$APP"
+          rm -rf "$CM_BUILD_DIR/build/ios/ipa"
+          mkdir -p "$CM_BUILD_DIR/build/ios/ipa/Payload"
+          ditto "$APP" "$CM_BUILD_DIR/build/ios/ipa/Payload/Terminus.app"
+          (
+            cd "$CM_BUILD_DIR/build/ios/ipa"
+            zip -qry Terminus-unsigned.ipa Payload
+          )
+          rm -rf "$CM_BUILD_DIR/build/ios/ipa/Payload"
+          unzip -l "$CM_BUILD_DIR/build/ios/ipa/Terminus-unsigned.ipa"
+    artifacts:
+      - build/ios/ipa/*.ipa
+      - build/ios/Terminus.xcarchive/dSYMs/*.dSYM
