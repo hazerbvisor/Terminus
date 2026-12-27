@@ -102,11 +102,15 @@ def main() -> None:
     readme = read(ROOT / "readme.md")
     assert "- (BOOL)prefersBulkProof" in engine
     assert "return UsesH12NativeReadCarrier(_profile);" in engine
-    assert 'strcmp(_profile->identifier, "ipad16,8-24A446") == 0' in engine
+    assert 'strcmp(profile->identifier, "ipad16,8-24A446") == 0' in engine
+    assert "static BOOL IsIPad16_8_24A446Profile" in engine
     assert "BOOL ipad16_8Completed =" in engine
     assert "result.numInputs == 26 &&" in engine
     assert "result.numOutputs == 1 && !result.loadError;" in engine
     assert "BOOL completed = h12Completed || ipad16_8Completed;" in engine
+    assert "result.numInputs == 7 && result.numOutputs == 1 && !result.loadError;" in engine
+    assert "result.numInputs == 16 && result.numOutputs == 2 && !result.loadError;" in engine
+    assert "BOOL completed = h18Completed || ipad16_8Completed;" in engine
     assert "!result.loaded &&" in engine
     assert "(result.loadError.code == 53 || result.loadError.code == 59)" in engine
     assert "underlying.unsignedIntValue == 1 && stage.unsignedIntValue == 4;" in engine

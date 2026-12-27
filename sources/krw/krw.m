@@ -242,6 +242,19 @@ static BOOL UsesComposedExactWrite(const KRWTargetProfile *profile) {
         (profile->capabilities & KRWCapabilityTransientZeroWrite) != 0;
 }
 
+// iPad16,8 / 24A446 runs the 24A446 planarmap consumer with the H16 carrier.
+// Its default completion callback now returns success after the malicious
+// assignments have been processed, so zero/max/exact carriers finish with a
+// live handle instead of the legacy post-store reject.  Keep this admission
+// pinned to the exact profile/carrier pair; individual callers also pin the
+// observed input/output shape.
+static BOOL IsIPad16_8_24A446Profile(const KRWTargetProfile *profile) {
+    return profile &&
+        strcmp(profile->identifier, "ipad16,8-24A446") == 0 &&
+        profile->hwxCPUSubtype == 7 && profile->zeroMapCount == 1 &&
+        strcmp(profile->zeroTemplate, "zero_template") == 0;
+}
+
 static NSString *ComposedExactWriteRoute(const KRWTargetProfile *profile) {
     return profile && profile->zeroMapCount == 2 ?
         @"h18_zero_max" : @"h12_zero_max";
@@ -2303,8 +2316,9 @@ static void KSLideLogToContext(void *opaque, const char *message) {
         underlying.unsignedIntValue == 1 && stage.unsignedIntValue == 4;
     if (!expected) {
         return [self fail:[NSString stringWithFormat:
-            @"%@ did not reach the pinned post-store failure: loaded=%d handle=%llu error=%@",
+            @"%@ did not reach the pinned post-store failure: loaded=%d handle=%llu inputs=%u outputs=%u error=%@",
             op, result.loaded, result.programHandle,
+            result.numInputs, result.numOutputs,
             result.errorChain ?: @"missing-result"] code:22 error:error];
     }
     return YES;
@@ -2484,9 +2498,7 @@ static void KSLideLogToContext(void *opaque, const char *message) {
     // exception/error.  Keep this admission restricted to that exact device,
     // build, carrier, graph shape, and subtype.
     BOOL ipad16_8Completed =
-        strcmp(_profile->identifier, "ipad16,8-24A446") == 0 &&
-        _profile->hwxCPUSubtype == 7 && _profile->zeroMapCount == 1 &&
-        strcmp(_profile->zeroTemplate, "zero_template") == 0 &&
+        IsIPad16_8_24A446Profile(_profile) &&
         !result.exceptionRaised && result.loaded &&
         result.programHandle != 0 && result.numInputs == 26 &&
         result.numOutputs == 1 && !result.loadError;
@@ -2583,15 +2595,22 @@ static void KSLideLogToContext(void *opaque, const char *message) {
     if (!result) return [self fail:@"write64_max transport failure" code:27 error:error];
     BOOL h18Completed = _profile->zeroMapCount == 2 &&
         !result.exceptionRaised && result.loaded && result.programHandle != 0 &&
-        result.numInputs == 7 && result.numOutputs == 1;
-    if (!h18Completed &&
+        result.numInputs == 7 && result.numOutputs == 1 && !result.loadError;
+    // The same 24A446 completion path applies to the H16 max carrier: the
+    // helper stores the patched address into saved x24 and the consumer's
+    // final unsigned-max store writes through it before returning success.
+    BOOL ipad16_8Completed = IsIPad16_8_24A446Profile(_profile) &&
+        !result.exceptionRaised && result.loaded && result.programHandle != 0 &&
+        result.numInputs == 7 && result.numOutputs == 1 && !result.loadError;
+    BOOL completed = h18Completed || ipad16_8Completed;
+    if (!completed &&
         ![self expectedFailResult:result op:@"write64_max" error:error]) return NO;
     if (loadResult) *loadResult = result;
     if (!_suppressLogging) {
         [self emit:[NSString stringWithFormat:
             @"write64_max issued target=%@ value=%@ transport=%@ elapsed_ms=%llu",
             Hex64(address), Hex64(value),
-            h18Completed ? @"loaded" : @"post-store-reject",
+            completed ? @"loaded" : @"post-store-reject",
             ElapsedMilliseconds(operationStart)]];
     }
     return YES;
@@ -3194,7 +3213,13 @@ static void KSLideLogToContext(void *opaque, const char *message) {
         _profile->zeroMapCount == 2 && result &&
         !result.exceptionRaised && result.loaded && result.programHandle != 0 &&
         result.numInputs == 16 && result.numOutputs == 2 && !result.loadError;
-    if (!result || (!h18Completed &&
+    // iPad16,8 / 24A446 completes the same direct exact carrier under the
+    // 24A446 default callback path.  Keep its pinned 16-input/2-output shape.
+    BOOL ipad16_8Completed = IsIPad16_8_24A446Profile(_profile) && result &&
+        !result.exceptionRaised && result.loaded && result.programHandle != 0 &&
+        result.numInputs == 16 && result.numOutputs == 2 && !result.loadError;
+    BOOL completed = h18Completed || ipad16_8Completed;
+    if (!result || (!completed &&
         ![self expectedFailResult:result op:@"write64_exact" error:error])) {
         _exactScratchReady = NO;
         if (!result && error && !*error) {
@@ -3206,7 +3231,7 @@ static void KSLideLogToContext(void *opaque, const char *message) {
     [self emit:[NSString stringWithFormat:
         @"write64_exact PASS target=%@ value=%@ transport=%@ transient_target_zero=0 controls_ms=%llu carrier_ms=%llu total_ms=%llu",
         Hex64(address), Hex64(value),
-        h18Completed ? @"loaded" : @"post-store-reject", controlsMs, carrierMs,
+        completed ? @"loaded" : @"post-store-reject", controlsMs, carrierMs,
         ElapsedMilliseconds(exactStart)]];
     // Every direct exact invocation borrows the read graph's aux/envelope
     // links for its descriptor vector. Force the next read to republish the
