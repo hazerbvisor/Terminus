@@ -105,9 +105,13 @@ def main() -> None:
     assert 'strcmp(profile->identifier, "ipad16,8-24A446") == 0' in engine
     assert "static BOOL IsIPad16_8_24A446Profile" in engine
     assert "BOOL ipad16_8Completed =" in engine
-    assert "result.numInputs == 26 &&" in engine
+    assert "iPad16,8 zero max-carrier template mismatch" in engine
+    assert "Write32(model, lowMap + 0x64, 105)" in engine
+    assert "Write32(model, highMap + 0x64, 106)" in engine
     assert "result.numOutputs == 1 && !result.loadError;" in engine
     assert "BOOL completed = h12Completed || ipad16_8Completed;" in engine
+    assert "iPad16,8 host-statistics read target invalid" in engine
+    assert "HOSTSTATS_READ PASS target=%@" in engine
     assert "result.numInputs == 7 && result.numOutputs == 1 && !result.loadError;" in engine
     assert "result.numInputs == 16 && result.numOutputs == 2 && !result.loadError;" in engine
     assert "BOOL completed = h18Completed || ipad16_8Completed;" in engine

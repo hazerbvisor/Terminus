@@ -2448,7 +2448,51 @@ static void KSLideLogToContext(void *opaque, const char *message) {
     if (__builtin_add_overflow(address, 0x80ULL, &encoded)) {
         return [self fail:@"zero64 target overflow" code:24 error:error];
     }
-    NSMutableData *model = [_zeroTemplate mutableCopy];
+    // iPad16,8 / 24A446's stock zero_template carries a populated procedure
+    // state gate, so the 24A446 H16 consumer skips the gated zero store while
+    // still returning a live completed handle.  Build the zero graph from the
+    // compiled write_max_template instead: its procedure state passes the
+    // gate, and its only low/high PlanarMap pair (maps 3/4) has the same
+    // shapes/groups as the zero pair.  Point that pair at planes 105/106 with
+    // encoded=target+0x80; its descriptor kind 0 takes the default callback,
+    // which does not overwrite x4=target, and the template value scalar stays
+    // zero so the trailing unsigned-max store leaves x24's old value alone.
+    const BOOL ipad16_8Zero = IsIPad16_8_24A446Profile(_profile);
+    NSMutableData *model = nil;
+    if (ipad16_8Zero) {
+        const NSUInteger lowMap = 0x659c;
+        const NSUInteger highMap = 0x66d0;
+        if (_writeTemplate.length != 81920 ||
+            Read32(_writeTemplate, lowMap + 0x24) != 4 ||
+            Read32(_writeTemplate, lowMap + 0x34) != 0x00080002 ||
+            Read32(_writeTemplate, highMap + 0x24) != 4 ||
+            Read32(_writeTemplate, highMap + 0x34) != 0x00080001 ||
+            Read32(_writeTemplate, lowMap + 0x64) != 0 ||
+            Read32(_writeTemplate, highMap + 0x64) != 1 ||
+            Read32(_writeTemplate, lowMap + 0x9c) != 0 ||
+            Read32(_writeTemplate, highMap + 0x9c) != 0 ||
+            Read32(_writeTemplate, lowMap + 0xb8) != 0 ||
+            Read32(_writeTemplate, highMap + 0xb8) != 0 ||
+            Read32(_writeTemplate, lowMap + 0xd8) !=
+                Read32(_writeTemplate, highMap + 0xd8) ||
+            Read32(_writeTemplate, kMaxWriteValueLowOffsets[0]) != 0 ||
+            Read32(_writeTemplate, kMaxWriteValueLowOffsets[0] + 8) != 0 ||
+            Read64(_writeTemplate, 0x5158) != 0xf8) {
+            return [self fail:@"iPad16,8 zero max-carrier template mismatch"
+                             code:24 error:error];
+        }
+        model = [_writeTemplate mutableCopy];
+        if (!model ||
+            !Write32(model, lowMap + 0x64, 105) ||
+            !Write32(model, highMap + 0x64, 106) ||
+            !Write32(model, lowMap + 0x9c, (uint32_t)encoded) ||
+            !Write32(model, highMap + 0x9c, (uint32_t)(encoded >> 32))) {
+            return [self fail:@"iPad16,8 zero model patch failed"
+                             code:24 error:error];
+        }
+    } else {
+        model = [_zeroTemplate mutableCopy];
+    }
     if (_profile->zeroMapCount == 2) {
         for (NSUInteger i = 0; i < 2; ++i) {
             if (_h18ZeroDescriptorTypes[i] == 1) continue;
@@ -2464,11 +2508,13 @@ static void KSLideLogToContext(void *opaque, const char *message) {
                     (uint32_t)(redirect >> 32));
         }
     }
-    for (uint32_t i = 0; i < _profile->zeroMapCount; ++i) {
-        Write32(model, _zeroMapLayout.lowMapFileOffsets[i] + 0x9c,
-                (uint32_t)encoded);
-        Write32(model, _zeroMapLayout.highMapFileOffsets[i] + 0x9c,
-                (uint32_t)(encoded >> 32));
+    if (!ipad16_8Zero) {
+        for (uint32_t i = 0; i < _profile->zeroMapCount; ++i) {
+            Write32(model, _zeroMapLayout.lowMapFileOffsets[i] + 0x9c,
+                    (uint32_t)encoded);
+            Write32(model, _zeroMapLayout.highMapFileOffsets[i] + 0x9c,
+                    (uint32_t)(encoded >> 32));
+        }
     }
     uint64_t operationStart = mach_absolute_time();
     [self emit:[NSString stringWithFormat:@"zero64 begin target=%@", Hex64(address)]];
@@ -2483,24 +2529,12 @@ static void KSLideLogToContext(void *opaque, const char *message) {
         _profile->zeroMapCount == 1 && !result.exceptionRaised &&
         result.loaded && result.programHandle != 0 &&
         result.numInputs == 8 && result.numOutputs == 1 && !result.loadError;
-    // iPad16,8 24A446's planarmap consumer still performs the forged zero
-    // store, then takes the default completion callback path now present in
-    // 24A446 instead of the 24B156 post-store reject:
-    //   * 0x8d0a174 gates on a freshly allocated context whose byte 0 is zero;
-    //   * 0x8d0a214 stores zero through x29, which 0x8d1e71c has reloaded as
-    //     target+0x80 from planes 105/106 in its saved-x29 slot;
-    //   * descriptor type on this exact H16 carrier takes the default callback
-    //     path (not the 8/9/14 paths that dereference x24), whose 24A446 branch
-    //     returns success without touching x4;
-    //   * the consumer later restores x29 from its own stack slot (0x8d0a5fc),
-    //     so the target remains zero.
-    // The observed live result is handle!=0, inputs=26, outputs=1 with no
-    // exception/error.  Keep this admission restricted to that exact device,
-    // build, carrier, graph shape, and subtype.
-    BOOL ipad16_8Completed =
-        IsIPad16_8_24A446Profile(_profile) &&
+    // The iPad16,8 write_max-derived zero graph keeps the same 7-input /
+    // 1-output graph shape as the max carrier.  Keep this admission pinned to
+    // that exact profile/graph shape.
+    BOOL ipad16_8Completed = ipad16_8Zero &&
         !result.exceptionRaised && result.loaded &&
-        result.programHandle != 0 && result.numInputs == 26 &&
+        result.programHandle != 0 && result.numInputs == 7 &&
         result.numOutputs == 1 && !result.loadError;
     BOOL completed = h12Completed || ipad16_8Completed;
     if (!completed &&
@@ -3456,6 +3490,78 @@ static void KSLideLogToContext(void *opaque, const char *message) {
                             error:(NSError **)error {
     uint64_t readStart = mach_absolute_time();
     if (!self.ready && ![self initializeWithError:error]) return NO;
+    // iPad16,8 / 24A446's stock read_template also completes without reaching
+    // the gated output path, so it cannot deliver the target bytes into the
+    // HOST_VM_INFO64 relay.  Use the kernel's frozen HOST_VM_INFO64 backing
+    // pointer as a read channel instead: retarget it to the requested address
+    // with the (now gate-correct) zero+max writer, copy it out, restore the
+    // pointer, and rearm the cache.  This path is only used for the exact
+    // iPad16,8 profile and is bypassed for the diagnostic read probes.
+    if (IsIPad16_8_24A446Profile(_profile) &&
+        !_readPrimeOnly && !_diagnosticReadPoison) {
+        uint64_t targetEnd = 0;
+        uint64_t control = 0;
+        uint64_t relay = 0;
+        if (!IsCanonicalKernelAddress(address) ||
+            __builtin_add_overflow(address, 7ULL, &targetEnd) ||
+            !IsCanonicalKernelAddress(targetEnd) ||
+            __builtin_add_overflow(_profile->hostVMInfo64ControlBase,
+                                   self.slide, &control) ||
+            __builtin_add_overflow(_profile->hostVMInfo64DataBase,
+                                   self.slide, &relay)) {
+            return [self fail:@"iPad16,8 host-statistics read target invalid"
+                             code:30 error:error];
+        }
+        NSError *probeError = nil;
+        BOOL frozen = [self write64MaxAtAddress:control
+                                          value:UINT64_MAX
+                                          error:&probeError] &&
+            [self write64MaxAtAddress:control + 8
+                                value:0x100
+                                error:&probeError];
+        BOOL pointed = frozen &&
+            [self bootstrapWrite64AtAddress:control + 0x18
+                                      value:address error:&probeError];
+        kern_return_t copyReturn = KERN_FAILURE;
+        mach_msg_type_number_t copyCount = 0;
+        NSData *snapshot = pointed ?
+            HostVMInfo64Copy(1, &copyReturn, &copyCount) : nil;
+        NSError *restoreError = nil;
+        BOOL restored = pointed &&
+            [self bootstrapWrite64AtAddress:control + 0x18
+                                      value:relay error:&restoreError];
+        NSError *resetError = nil;
+        BOOL resetCurrent = [self zero64AtAddress:control + 8
+                                            error:&resetError];
+        BOOL resetLast = resetCurrent &&
+            [self zero64AtAddress:control error:&resetError];
+        if (resetCurrent && resetLast) {
+            usleep(1250 * 1000);
+            HostVMInfo64Copy(1, &copyReturn, &copyCount);
+        }
+        if (!pointed || !snapshot || snapshot.length < sizeof(uint64_t)) {
+            return [self fail:[NSString stringWithFormat:
+                @"iPad16,8 host-statistics read failed target=%@ pointed=%d kr=0x%x snapshot=%lu: %@",
+                Hex64(address), pointed, copyReturn,
+                (unsigned long)snapshot.length,
+                probeError.localizedDescription ?: @"unknown"]
+                             code:30 error:error];
+        }
+        if (!restored || !resetCurrent || !resetLast) {
+            return [self fail:[NSString stringWithFormat:
+                @"iPad16,8 host-statistics read cleanup failed restored=%d reset=%d/%d: %@",
+                restored, resetCurrent, resetLast,
+                (restoreError ?: resetError).localizedDescription ?: @"unknown"]
+                             code:30 error:error];
+        }
+        uint64_t observed = Read64(snapshot, 0);
+        if (value) *value = observed;
+        [self emit:[NSString stringWithFormat:
+            @"HOSTSTATS_READ PASS target=%@ value=%@ elapsed_ms=%llu",
+            Hex64(address), Hex64(observed),
+            ElapsedMilliseconds(readStart)]];
+        return YES;
+    }
     if (![self prepareReadContextForTarget:address error:error]) return NO;
     const BOOL h12NativeReadCarrier =
         UsesH12NativeReadCarrier(_profile);
