@@ -2469,12 +2469,34 @@ static void KSLideLogToContext(void *opaque, const char *message) {
         _profile->zeroMapCount == 1 && !result.exceptionRaised &&
         result.loaded && result.programHandle != 0 &&
         result.numInputs == 8 && result.numOutputs == 1 && !result.loadError;
-    if (!h12Completed &&
+    // iPad16,8 24A446's planarmap consumer still performs the forged zero
+    // store, then takes the default completion callback path now present in
+    // 24A446 instead of the 24B156 post-store reject:
+    //   * 0x8d0a174 gates on a freshly allocated context whose byte 0 is zero;
+    //   * 0x8d0a214 stores zero through x29, which 0x8d1e71c has reloaded as
+    //     target+0x80 from planes 105/106 in its saved-x29 slot;
+    //   * descriptor type on this exact H16 carrier takes the default callback
+    //     path (not the 8/9/14 paths that dereference x24), whose 24A446 branch
+    //     returns success without touching x4;
+    //   * the consumer later restores x29 from its own stack slot (0x8d0a5fc),
+    //     so the target remains zero.
+    // The observed live result is handle!=0, inputs=26, outputs=1 with no
+    // exception/error.  Keep this admission restricted to that exact device,
+    // build, carrier, graph shape, and subtype.
+    BOOL ipad16_8Completed =
+        strcmp(_profile->identifier, "ipad16,8-24A446") == 0 &&
+        _profile->hwxCPUSubtype == 7 && _profile->zeroMapCount == 1 &&
+        strcmp(_profile->zeroTemplate, "zero_template") == 0 &&
+        !result.exceptionRaised && result.loaded &&
+        result.programHandle != 0 && result.numInputs == 26 &&
+        result.numOutputs == 1 && !result.loadError;
+    BOOL completed = h12Completed || ipad16_8Completed;
+    if (!completed &&
         ![self expectedFailResult:result op:@"zero64" error:error]) return NO;
     if (loadResult) *loadResult = result;
     [self emit:[NSString stringWithFormat:
         @"zero64 issued target=%@ transport=%@ elapsed_ms=%llu",
-        Hex64(address), h12Completed ? @"loaded" : @"post-store-reject",
+        Hex64(address), completed ? @"loaded" : @"post-store-reject",
         ElapsedMilliseconds(operationStart)]];
     return YES;
 }
