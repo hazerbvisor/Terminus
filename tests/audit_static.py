@@ -70,6 +70,34 @@ def main() -> None:
     assert "leak.c in Sources" in project
     assert "grabkernel.m in Sources" in project
 
+    kaslr = read(ROOT / "sources" / "kaslr" / "kaslr_slide.c")
+    for value in (
+        "#include <mach/mach_host.h>",
+        "host_statistics64(",
+        "#define SQ_MAX_HOLD_PCT 45u",
+        "#define SQ_FREE_GOAL_PAGES 1024u",
+        "#define SQ_FREE_FLOOR_PAGES 512u",
+        "#define SQ_COMP_ABS_GROW_PCT 25u",
+        "#define SQ_UNCOMP_ABS_GROW_PCT 30u",
+        "#define SQ_ROTATE_EXTRA 8",
+        "sq_available_pages(",
+        "sq_grow_budget_for(",
+        "sq_grow_blocker(",
+        "sq_drop_oldest(",
+        "sq_sustain_on",
+        "squeeze_hold();",
+        "squeeze_release();",
+        "squeeze plan:",
+    ):
+        assert value in kaslr
+    assert "SQ_FREE_HIGH_PAGES" not in kaslr
+    assert "#define SQ_MAX_HOLD_PCT 70u" not in kaslr
+    assert "compressor-grow-limit" in kaslr
+    assert "free-goal" in kaslr
+    assert "sample-budget" in kaslr
+    assert "rotate-trim" in kaslr
+    assert "refusing to hold without pressure feedback" in kaslr
+
     engine = read(KRW / "krw.m")
     readme = read(ROOT / "readme.md")
     assert "- (BOOL)prefersBulkProof" in engine

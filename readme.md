@@ -80,6 +80,14 @@ recognizes frame chains, and votes their saved return addresses against the
 exact kernelcache. It publishes a slide only when the leading vote has at
 least 12 distinct return addresses and twice the runner-up's support.
 
+Memory pressure for stack collection is bounded: the resolver holds anonymous
+pages under a 45% RAM cap and only while `host_statistics64` shows free-page
+headroom and baseline-relative compressor usage well below system limits. A
+sustain thread keeps held pages referenced, and the hold rotates at the cap to
+maintain pageout pressure without growing the compressor toward shortage.
+Resolver and squeeze diagnostics are written durably to
+`Documents/krw-probe.txt`.
+
 This is the repository's sole KASLR resolver. On a cold run, Terminus uses the
 vendored `libgrabkernel2` path to download the current machine/build
 kernelcache from Apple's firmware CDN and caches it under the app's Caches

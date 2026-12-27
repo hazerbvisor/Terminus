@@ -23,6 +23,7 @@
 #include <fcntl.h>
 #include <mach-o/loader.h>
 #include <mach/mach.h>
+#include <mach/mach_host.h>
 #include <os/proc.h>
 #include <pthread.h>
 #include <stdarg.h>
@@ -479,38 +480,99 @@ static double kstack_park(int n)
 /* stack_collect() runs from the pageout garbage collector, which runs only
  * while the pageout scan is active, which is only while free pages are under
  * vm.vm_page_free_target. Incompressible anonymous memory is held to keep them
- * there. An app cannot read the free count, but it can read its own headroom
- * before jetsam; filling to just under that limit is what pushes the device
- * into the pageout scan, since iOS already keeps little memory free.
- * squeeze_hold() runs every groom tick and keeps the hold at that edge. */
-#define SQ_CHUNK (16u << 20)
-#define SQ_APP_MARGIN (384ull << 20)
+ * there. Filling to the app's jetsam headroom is unsafe on large-RAM devices:
+ * pageout compresses the held pages into the compressor, and the old CPR limit
+ * let the compressor approach its own limit on 12 GB iPads, causing a
+ * vm-compressor-space-shortage jetsam. Instead:
+ *  - hold at most 45% of physical RAM and keep SQ_APP_MARGIN of app headroom,
+ *  - stop growth at conservative compressor limits computed from the baseline
+ *    sample and capped well below the observed 12 GB failure,
+ *  - grow only while free pages are above SQ_FREE_GOAL_PAGES, in chunks
+ *    budgeted from the latest fresh host_statistics64 sample so free pages
+ *    cannot fall from the goal to the reserve within one sample window,
+ *  - keep held pages referenced from sustain_thread so pageout reactivates
+ *    them instead of compressing them, and
+ *  - rotate the oldest chunk once the hard hold cap is reached so allocation
+ *    pressure continues without growing the hold past the cap.
+ *
+ * host_statistics64 is rate-limited per caller to a randomized 2-10 fresh
+ * queries per one-second window (cached results afterwards). Polling no more
+ * often than every 550 ms keeps at most two calls in a window, so samples stay
+ * fresh. The chunk budget still halves the free headroom above the floor on
+ * every sample to tolerate a cached sample and concurrent allocation. */
+#define SQ_CHUNK (4u << 20)
+#define SQ_CHUNK_PAGES (SQ_CHUNK / KPAGE)
+#define SQ_APP_MARGIN (512ull << 20)
+#define SQ_MAX_HOLD_PCT 45u
+#define SQ_FREE_GOAL_PAGES 1024u
+#define SQ_FREE_FLOOR_PAGES 512u
+#define SQ_COMP_ABS_GROW_PCT 25u
+#define SQ_COMP_ABS_SHRINK_PCT 30u
+#define SQ_COMP_ABS_EMERGENCY_PCT 35u
+#define SQ_COMP_DELTA_GROW_PCT 10u
+#define SQ_COMP_DELTA_SHRINK_PCT 14u
+#define SQ_COMP_DELTA_EMERGENCY_PCT 18u
+#define SQ_UNCOMP_ABS_GROW_PCT 30u
+#define SQ_UNCOMP_ABS_SHRINK_PCT 35u
+#define SQ_UNCOMP_ABS_EMERGENCY_PCT 40u
+#define SQ_UNCOMP_DELTA_GROW_PCT 14u
+#define SQ_UNCOMP_DELTA_SHRINK_PCT 18u
+#define SQ_UNCOMP_DELTA_EMERGENCY_PCT 22u
+#define SQ_SAMPLE_INTERVAL 0.55
+#define SQ_MAX_BURST_CHUNKS 128
+#define SQ_ROTATE_EXTRA 8
+#define SQ_DROP_SHRINK 16
+#define SQ_DROP_EMERGENCY 64
+#define SQ_FILL_INTERVAL_US (2 * 1000)
+#define SQ_LOG_CHUNKS 128
+
+typedef struct {
+	uint64_t free_pages;
+	uint64_t external_pages;
+	uint64_t compressor_pages;
+	uint64_t uncompressed_pages;
+	uint64_t compressions;
+	uint64_t decompressions;
+	uint64_t reactivations;
+	uint64_t pageouts;
+	uint64_t purges;
+} SqVMStats;
+
 static void **sq;
 static volatile int sq_n;
 static int sq_cap;
+static int sq_alloc_cap;
 static volatile int sustain_stop;
+static volatile int sq_sustain_on;
 static pthread_t sustain_tid;
 static int sustain_live;
 
-/* Walking held memory that pageout has compressed pulls it back in, which
- * keeps free pages low without growing the footprint. */
 static pthread_mutex_t sq_lock = PTHREAD_MUTEX_INITIALIZER;
-static void *sustain_thread(void *v)
+static mach_port_t sq_host;
+static uint64_t sq_mem_pages;
+static uint64_t sq_avail_floor_pages;
+static uint64_t sq_base_comp_pages;
+static uint64_t sq_base_uncomp_pages;
+static uint64_t sq_comp_grow_pages;
+static uint64_t sq_comp_shrink_pages;
+static uint64_t sq_comp_emergency_pages;
+static uint64_t sq_uncomp_grow_pages;
+static uint64_t sq_uncomp_shrink_pages;
+static uint64_t sq_uncomp_emergency_pages;
+static SqVMStats sq_vm;
+static int sq_vm_valid;
+static int sq_vm_warned;
+static unsigned sq_sample_gen;
+static unsigned sq_budget_gen;
+static int sq_grow_budget;
+static unsigned sq_drop_gen;
+static double sq_last_sample;
+static double sq_last_note_time;
+static int sq_last_note_code = -1;
+
+static unsigned long long sq_pages_mb(uint64_t pages)
 {
-	(void)v;
-	while (!sustain_stop) {
-		for (int i = 0; i < sq_n && !sustain_stop; i++) {
-			pthread_mutex_lock(&sq_lock);
-			volatile uint64_t *q = i < sq_n ? sq[i] : NULL;
-			uint64_t acc = 0;
-			for (size_t j = 0; q && j < SQ_CHUNK / 8 && !sustain_stop; j += KPAGE / 8)
-				acc += q[j];
-			pthread_mutex_unlock(&sq_lock);
-			(void)acc;
-		}
-		usleep(50 * 1000);
-	}
-	return NULL;
+	return (unsigned long long)((pages * KPAGE) >> 20);
 }
 
 static void sq_fill(uint64_t *p, uint64_t x)
@@ -526,24 +588,433 @@ static void sq_fill(uint64_t *p, uint64_t x)
 		memcpy(p + o, p, 1u << 20);
 }
 
+static int sq_vm_sample(double t)
+{
+	if ((sq_vm_valid || sq_last_sample > 0) &&
+	    t - sq_last_sample < SQ_SAMPLE_INTERVAL)
+		return sq_vm_valid;
+	if (!sq_host)
+		sq_host = mach_host_self();
+	vm_statistics64_data_t vs;
+	mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
+	memset(&vs, 0, sizeof vs);
+	kern_return_t kr = host_statistics64(sq_host, HOST_VM_INFO64,
+	                                     (host_info64_t)&vs, &count);
+	sq_last_sample = t;
+	if (kr != KERN_SUCCESS || count != HOST_VM_INFO64_COUNT) {
+		if (!sq_vm_warned) {
+			sq_vm_warned = 1;
+			printf("[*] squeeze: host_statistics64 failed kr=0x%x count=%u; "
+			       "refusing to hold without pressure feedback\n",
+			       kr, (unsigned)count);
+		}
+		sq_vm_valid = 0;
+		return 0;
+	}
+	SqVMStats next;
+	next.free_pages = vs.free_count > vs.speculative_count ?
+		(uint64_t)(vs.free_count - vs.speculative_count) : 0;
+	next.external_pages = vs.external_page_count;
+	next.compressor_pages = vs.compressor_page_count;
+	next.uncompressed_pages = vs.total_uncompressed_pages_in_compressor;
+	next.compressions = vs.compressions;
+	next.decompressions = vs.decompressions;
+	next.reactivations = vs.reactivations;
+	next.pageouts = vs.pageouts;
+	next.purges = vs.purges;
+	sq_vm = next;
+	sq_vm_valid = 1;
+	sq_sample_gen++;
+	return 1;
+}
+
+static uint64_t sq_available_pages(const SqVMStats *v)
+{
+	return v->free_pages + v->external_pages;
+}
+
+static int sq_comp_elevated(const SqVMStats *v, uint64_t comp_limit,
+                            uint64_t uncomp_limit)
+{
+	if (comp_limit && v->compressor_pages > comp_limit)
+		return 1;
+	if (uncomp_limit && v->uncompressed_pages > uncomp_limit)
+		return 1;
+	return 0;
+}
+
+static int sq_comp_grow_elevated(const SqVMStats *v)
+{
+	return sq_comp_elevated(v, sq_comp_grow_pages, sq_uncomp_grow_pages);
+}
+
+static int sq_comp_shrink_elevated(const SqVMStats *v)
+{
+	return sq_comp_elevated(v, sq_comp_shrink_pages, sq_uncomp_shrink_pages);
+}
+
+static int sq_comp_emergency_elevated(const SqVMStats *v)
+{
+	return sq_comp_elevated(v, sq_comp_emergency_pages,
+	                        sq_uncomp_emergency_pages);
+}
+
+static int sq_available_low(const SqVMStats *v)
+{
+	return sq_avail_floor_pages &&
+	       sq_available_pages(v) < sq_avail_floor_pages;
+}
+
+static const char *sq_backoff_reason(const SqVMStats *v, uint64_t proc_avail,
+                                     int emergency)
+{
+	if (emergency) {
+		if (sq_comp_emergency_elevated(v))
+			return "compressor";
+		if (sq_avail_floor_pages &&
+		    sq_available_pages(v) < sq_avail_floor_pages * 3 / 4)
+			return "available";
+		if (proc_avail < SQ_APP_MARGIN / 2)
+			return "process";
+		return NULL;
+	}
+	if (sq_comp_shrink_elevated(v))
+		return "compressor";
+	if (sq_available_low(v))
+		return "available";
+	if (proc_avail < SQ_APP_MARGIN)
+		return "process";
+	return NULL;
+}
+
+static int sq_grow_budget_for(const SqVMStats *v)
+{
+	if (sq_budget_gen == sq_sample_gen)
+		return sq_grow_budget;
+	sq_budget_gen = sq_sample_gen;
+	if (!v || v->free_pages <= SQ_FREE_GOAL_PAGES) {
+		sq_grow_budget = 0;
+		return 0;
+	}
+	if (v->free_pages <= SQ_FREE_FLOOR_PAGES) {
+		sq_grow_budget = 0;
+		return 0;
+	}
+	uint64_t headroom = v->free_pages - SQ_FREE_FLOOR_PAGES;
+	uint64_t chunks = (headroom / 2) / SQ_CHUNK_PAGES;
+	if (chunks < 1)
+		chunks = 1;
+	if (chunks > SQ_MAX_BURST_CHUNKS)
+		chunks = SQ_MAX_BURST_CHUNKS;
+	sq_grow_budget = (int)chunks;
+	return sq_grow_budget;
+}
+
+static const char *sq_grow_blocker(const SqVMStats *v, uint64_t proc_avail)
+{
+	if (!v)
+		return "vm-stats";
+	if (proc_avail <= SQ_APP_MARGIN + SQ_CHUNK)
+		return "process-headroom";
+	if (sq_comp_shrink_elevated(v))
+		return "compressor";
+	if (sq_comp_grow_elevated(v))
+		return "compressor-grow-limit";
+	if (sq_available_low(v))
+		return "available-floor";
+	if (v->free_pages <= SQ_FREE_GOAL_PAGES)
+		return "free-goal";
+	if (sq_n >= sq_cap + SQ_ROTATE_EXTRA)
+		return "hold-cap";
+	if (sq_grow_budget_for(v) <= 0)
+		return "sample-budget";
+	return NULL;
+}
+
+static void sq_log_state(const char *verb, const char *reason, double t,
+                         uint64_t proc_avail)
+{
+	(void)t;
+	size_t held = (size_t)sq_n * (SQ_CHUNK >> 20);
+	if (sq_vm_valid) {
+		if (reason && *reason) {
+			printf("    squeeze %s: held %zu MB (%d/%d chunks), proc %zu MB, "
+			       "free %llu MB, file %llu MB, avail %llu MB, "
+			       "comp %llu MB, uncomp %llu MB: %s\n",
+			       verb, held, sq_n, sq_cap, (size_t)(proc_avail >> 20),
+			       sq_pages_mb(sq_vm.free_pages),
+			       sq_pages_mb(sq_vm.external_pages),
+			       sq_pages_mb(sq_available_pages(&sq_vm)),
+			       sq_pages_mb(sq_vm.compressor_pages),
+			       sq_pages_mb(sq_vm.uncompressed_pages), reason);
+		} else {
+			printf("    squeeze %s: held %zu MB (%d/%d chunks), proc %zu MB, "
+			       "free %llu MB, file %llu MB, avail %llu MB, "
+			       "comp %llu MB, uncomp %llu MB\n",
+			       verb, held, sq_n, sq_cap, (size_t)(proc_avail >> 20),
+			       sq_pages_mb(sq_vm.free_pages),
+			       sq_pages_mb(sq_vm.external_pages),
+			       sq_pages_mb(sq_available_pages(&sq_vm)),
+			       sq_pages_mb(sq_vm.compressor_pages),
+			       sq_pages_mb(sq_vm.uncompressed_pages));
+		}
+	} else {
+		printf("    squeeze %s: held %zu MB (%d/%d chunks), proc %zu MB%s%s\n",
+		       verb, held, sq_n, sq_cap, (size_t)(proc_avail >> 20),
+		       reason && *reason ? ": " : "", reason && *reason ? reason : "");
+	}
+}
+
+static void sq_note(int code, const char *reason, double t,
+                    uint64_t proc_avail, int force)
+{
+	static const char *const verbs[] = {
+		"state", "grow", "backoff", "emergency"
+	};
+	if (code < 0 || code > 3)
+		code = 0;
+	if (!force && code == sq_last_note_code &&
+	    t - sq_last_note_time < 1.0)
+		return;
+	sq_last_note_code = code;
+	sq_last_note_time = t;
+	sq_log_state(verbs[code], reason, t, proc_avail);
+}
+
+static int sq_append_chunk(void)
+{
+	pthread_mutex_lock(&sq_lock);
+	int room = sq_n < sq_alloc_cap;
+	pthread_mutex_unlock(&sq_lock);
+	if (!room)
+		return 0;
+	uint64_t *p = mmap(NULL, SQ_CHUNK, PROT_READ | PROT_WRITE,
+	                   MAP_PRIVATE | MAP_ANON, -1, 0);
+	if (p == MAP_FAILED)
+		return 0;
+	sq_fill(p, 0x9E3779B97F4A7C15ull ^ (uint64_t)sq_n << 32);
+	pthread_mutex_lock(&sq_lock);
+	if (sq_n >= sq_alloc_cap) {
+		pthread_mutex_unlock(&sq_lock);
+		munmap(p, SQ_CHUNK);
+		return 0;
+	}
+	sq[sq_n++] = p;
+	pthread_mutex_unlock(&sq_lock);
+	return 1;
+}
+
+static int sq_drop_oldest(int max_drop)
+{
+	int dropped = 0;
+	while (dropped < max_drop) {
+		void *p = NULL;
+		pthread_mutex_lock(&sq_lock);
+		if (sq_n <= 0) {
+			pthread_mutex_unlock(&sq_lock);
+			break;
+		}
+		p = sq[0];
+		if (sq_n > 1)
+			memmove(&sq[0], &sq[1],
+			        (size_t)(sq_n - 1) * sizeof sq[0]);
+		sq[--sq_n] = NULL;
+		pthread_mutex_unlock(&sq_lock);
+		if (p)
+			munmap(p, SQ_CHUNK);
+		dropped++;
+	}
+	return dropped;
+}
+
+/* Walking held memory that pageout has compressed pulls it back in, which
+ * keeps free pages low without growing the footprint. Touch one page at a
+ * time under sq_lock so an emergency drop never waits on a whole chunk walk,
+ * and stop immediately when compressor pressure disables sustaining. */
+static void *sustain_thread(void *v)
+{
+	(void)v;
+	while (!sustain_stop) {
+		if (!sq_sustain_on) {
+			usleep(20 * 1000);
+			continue;
+		}
+		uint64_t acc = 0;
+		for (int i = 0; i < sq_n && !sustain_stop && sq_sustain_on; i++) {
+			for (size_t j = 0; j < SQ_CHUNK / 8; j += KPAGE / 8) {
+				int keep;
+				pthread_mutex_lock(&sq_lock);
+				if (i < sq_n && sq[i])
+					acc += ((volatile uint64_t *)sq[i])[j];
+				keep = !sustain_stop && sq_sustain_on;
+				pthread_mutex_unlock(&sq_lock);
+				if (!keep)
+					break;
+			}
+		}
+		(void)acc;
+		usleep(50 * 1000);
+	}
+	return NULL;
+}
+
+static uint64_t sq_limit(uint64_t base, uint64_t abs_pct, uint64_t delta_pct)
+{
+	uint64_t absolute = sq_mem_pages * abs_pct / 100;
+	uint64_t relative = base + sq_mem_pages * delta_pct / 100;
+	return absolute < relative ? absolute : relative;
+}
+
+static void sq_configure(void)
+{
+	uint64_t memsize = 0;
+	size_t ml = sizeof memsize;
+	if (sysctlbyname("hw.memsize", &memsize, &ml, NULL, 0) != 0)
+		memsize = 0;
+	sq_mem_pages = memsize ? memsize / KPAGE : 0;
+	if (!sq_vm_valid && !sq_vm_warned)
+		sq_vm_sample(now());
+	uint64_t proc_avail = os_proc_available_memory();
+	if (sq_mem_pages) {
+		uint64_t critical_pct = memsize <= (3ull << 30) ? 5 : 4;
+		sq_avail_floor_pages = sq_mem_pages * critical_pct * 2 / 100;
+		sq_base_comp_pages = sq_vm_valid ? sq_vm.compressor_pages : 0;
+		sq_base_uncomp_pages = sq_vm_valid ? sq_vm.uncompressed_pages : 0;
+		sq_comp_grow_pages = sq_limit(sq_base_comp_pages,
+			SQ_COMP_ABS_GROW_PCT, SQ_COMP_DELTA_GROW_PCT);
+		sq_comp_shrink_pages = sq_limit(sq_base_comp_pages,
+			SQ_COMP_ABS_SHRINK_PCT, SQ_COMP_DELTA_SHRINK_PCT);
+		sq_comp_emergency_pages = sq_limit(sq_base_comp_pages,
+			SQ_COMP_ABS_EMERGENCY_PCT, SQ_COMP_DELTA_EMERGENCY_PCT);
+		sq_uncomp_grow_pages = sq_limit(sq_base_uncomp_pages,
+			SQ_UNCOMP_ABS_GROW_PCT, SQ_UNCOMP_DELTA_GROW_PCT);
+		sq_uncomp_shrink_pages = sq_limit(sq_base_uncomp_pages,
+			SQ_UNCOMP_ABS_SHRINK_PCT, SQ_UNCOMP_DELTA_SHRINK_PCT);
+		sq_uncomp_emergency_pages = sq_limit(sq_base_uncomp_pages,
+			SQ_UNCOMP_ABS_EMERGENCY_PCT,
+			SQ_UNCOMP_DELTA_EMERGENCY_PCT);
+	} else {
+		sq_avail_floor_pages = 0;
+		sq_base_comp_pages = 0;
+		sq_base_uncomp_pages = 0;
+		sq_comp_grow_pages = 0;
+		sq_comp_shrink_pages = 0;
+		sq_comp_emergency_pages = 0;
+		sq_uncomp_grow_pages = 0;
+		sq_uncomp_shrink_pages = 0;
+		sq_uncomp_emergency_pages = 0;
+	}
+	uint64_t max_hold = sq_vm_valid && memsize ?
+		memsize * SQ_MAX_HOLD_PCT / 100 : 0;
+	if (proc_avail > SQ_APP_MARGIN) {
+		uint64_t by_avail = proc_avail - SQ_APP_MARGIN;
+		if (by_avail < max_hold)
+			max_hold = by_avail;
+	} else {
+		max_hold = 0;
+	}
+	max_hold = max_hold / SQ_CHUNK * SQ_CHUNK;
+	sq_cap = (int)(max_hold / SQ_CHUNK);
+	sq_alloc_cap = sq_cap > 0 ? sq_cap + SQ_ROTATE_EXTRA : 0;
+	if (sq_cap > 0) {
+		sq = calloc((size_t)sq_alloc_cap, sizeof *sq);
+		if (!sq) {
+			sq_cap = 0;
+			sq_alloc_cap = 0;
+		}
+	}
+	printf("[*] squeeze plan: RAM %llu MB, avail %zu MB, hold cap %d MB (<=%u%%), "
+	       "free goal/floor %u/%u pages, avail floor %llu MB, "
+	       "comp grow/shrink/emerg %llu/%llu/%llu MB (base %llu MB), "
+	       "uncomp grow/shrink/emerg %llu/%llu/%llu MB (base %llu MB)\n",
+	       (unsigned long long)(memsize >> 20),
+	       (size_t)(proc_avail >> 20),
+	       sq ? sq_cap * (int)(SQ_CHUNK >> 20) : 0, (unsigned)SQ_MAX_HOLD_PCT,
+	       (unsigned)SQ_FREE_GOAL_PAGES, (unsigned)SQ_FREE_FLOOR_PAGES,
+	       sq_pages_mb(sq_avail_floor_pages),
+	       sq_pages_mb(sq_comp_grow_pages),
+	       sq_pages_mb(sq_comp_shrink_pages),
+	       sq_pages_mb(sq_comp_emergency_pages),
+	       sq_pages_mb(sq_base_comp_pages),
+	       sq_pages_mb(sq_uncomp_grow_pages),
+	       sq_pages_mb(sq_uncomp_shrink_pages),
+	       sq_pages_mb(sq_uncomp_emergency_pages),
+	       sq_pages_mb(sq_base_uncomp_pages));
+}
+
 /* Returns the MB held. */
 static size_t squeeze(void)
 {
-	size_t avail = os_proc_available_memory();
-	if (!avail)
-		return 0;
-	sq_cap = (int)(avail / SQ_CHUNK) + 1;
-	if (!(sq = calloc((size_t)sq_cap, sizeof *sq)))
-		return 0;
-	uint64_t x = 0x243F6A8885A308D3ull ^ (uint64_t)getpid();
-	while (sq_n < sq_cap && os_proc_available_memory() > SQ_APP_MARGIN + SQ_CHUNK) {
-		uint64_t *p = mmap(NULL, SQ_CHUNK, PROT_READ | PROT_WRITE,
-				   MAP_PRIVATE | MAP_ANON, -1, 0);
-		if (p == MAP_FAILED)
-			break;
-		sq_fill(p, x ^ (uint64_t)sq_n << 32);
-		sq[sq_n++] = p;
+	double t = now();
+	if (sq) {
+		for (int i = 0; i < sq_n; i++)
+			if (sq[i])
+				munmap(sq[i], SQ_CHUNK);
+		free(sq);
 	}
+	sq = NULL;
+	sq_n = 0;
+	sq_cap = 0;
+	sq_alloc_cap = 0;
+	sq_vm_valid = 0;
+	sq_vm_warned = 0;
+	sq_sample_gen = 0;
+	sq_budget_gen = 0;
+	sq_grow_budget = 0;
+	sq_drop_gen = 0;
+	sq_last_sample = 0;
+	sq_last_note_time = t - 10.0;
+	sq_last_note_code = -1;
+	sq_sustain_on = 0;
+	sq_configure();
+	if (!sq || sq_cap <= 0) {
+		printf("    squeeze state: no hold budget (stats=%d cap=%d chunks)\n",
+		       sq_vm_valid, sq_cap);
+		return 0;
+	}
+
+	const char *stop = "cap";
+	while (sq_n < sq_cap) {
+		t = now();
+		uint64_t proc_avail = os_proc_available_memory();
+		int sampled = sq_vm_sample(t);
+		const SqVMStats *v = sampled ? &sq_vm : NULL;
+		const char *block = sq_grow_blocker(v, proc_avail);
+		if (block) {
+			if (!strcmp(block, "sample-budget")) {
+				usleep(20 * 1000);
+				continue;
+			}
+			stop = block;
+			break;
+		}
+		if (!sq_append_chunk()) {
+			stop = "mmap";
+			break;
+		}
+		if (sq_grow_budget > 0)
+			sq_grow_budget--;
+		if (sq_n % SQ_LOG_CHUNKS == 0)
+			sq_note(1, NULL, t, os_proc_available_memory(), 1);
+		usleep(SQ_FILL_INTERVAL_US);
+	}
+	if (sq_n >= sq_cap)
+		stop = "cap";
+	uint64_t proc_avail = os_proc_available_memory();
+	if (!sq_vm_valid) {
+		if (sq_n > 0)
+			sq_drop_oldest(sq_n);
+		sq_note(1, "vm-stats-release", now(), proc_avail, 1);
+		return 0;
+	}
+	sq_note(1, stop, now(), proc_avail, 1);
+	if (sq_vm_valid)
+		sq_sustain_on = !sq_comp_emergency_elevated(&sq_vm) &&
+		                !(sq_avail_floor_pages &&
+		                  sq_available_pages(&sq_vm) <
+		                      sq_avail_floor_pages * 3 / 4) &&
+		                sq_vm.free_pages >= SQ_FREE_FLOOR_PAGES / 2 &&
+		                proc_avail >= SQ_APP_MARGIN / 2;
 	sustain_stop = 0;
 	sustain_live = !pthread_create(&sustain_tid, NULL, sustain_thread, NULL);
 	return (size_t)sq_n * (SQ_CHUNK >> 20);
@@ -551,26 +1022,71 @@ static size_t squeeze(void)
 
 /* The controller: called every groom tick. Too little pressure and the pageout
  * scan stops, and with it the collection at the next tick; too much and jetsam
- * takes the app. */
+ * takes the app. Stats-driven drops happen at most once per fresh sample so a
+ * cached sample cannot drain the hold; growth is limited by the sample chunk
+ * budget and rotation replenishes pressure at the hold cap. */
 static void squeeze_hold(void)
 {
 	if (!sq)
 		return;
-	size_t avail = os_proc_available_memory();
-	if (avail < SQ_APP_MARGIN / 2 && sq_n > 0) {
-		pthread_mutex_lock(&sq_lock);
-		munmap(sq[--sq_n], SQ_CHUNK);
-		sq[sq_n] = NULL;
-		pthread_mutex_unlock(&sq_lock);
-	} else if (avail > SQ_APP_MARGIN + SQ_CHUNK && sq_n < sq_cap) {
-		uint64_t *p = mmap(NULL, SQ_CHUNK, PROT_READ | PROT_WRITE,
-				   MAP_PRIVATE | MAP_ANON, -1, 0);
-		if (p != MAP_FAILED) {
-			sq_fill(p, 0x9E3779B97F4A7C15ull ^ (uint64_t)sq_n << 32);
-			pthread_mutex_lock(&sq_lock);
-			sq[sq_n++] = p;
-			pthread_mutex_unlock(&sq_lock);
+	double t = now();
+	uint64_t proc_avail = os_proc_available_memory();
+	int sampled = sq_vm_sample(t);
+	const SqVMStats *v = sampled ? &sq_vm : NULL;
+	if (proc_avail < SQ_APP_MARGIN / 2 && sq_n > 0) {
+		if (sq_drop_oldest(1))
+			sq_note(2, "process-headroom", t, proc_avail, 0);
+	}
+	if (!v) {
+		sq_sustain_on = 0;
+		if (sq_n > 0 &&
+		    sq_drop_oldest(sq_n) > 0)
+			sq_note(3, "vm-stats", t, proc_avail, 0);
+		return;
+	}
+	sq_sustain_on = !sq_comp_emergency_elevated(v) &&
+	                !(sq_avail_floor_pages &&
+	                  sq_available_pages(v) <
+	                      sq_avail_floor_pages * 3 / 4) &&
+	                v->free_pages >= SQ_FREE_FLOOR_PAGES / 2 &&
+	                proc_avail >= SQ_APP_MARGIN / 2;
+	if (sq_sample_gen != sq_drop_gen) {
+		sq_drop_gen = sq_sample_gen;
+		const char *emergency = sq_backoff_reason(v, proc_avail, 1);
+		if (emergency) {
+			if (sq_drop_oldest(SQ_DROP_EMERGENCY)) {
+				sq_sustain_on = 0;
+				sq_note(3, emergency, t, proc_avail, 0);
+			}
+			return;
 		}
+		const char *shrink = sq_backoff_reason(v, proc_avail, 0);
+		if (shrink) {
+			if (sq_drop_oldest(SQ_DROP_SHRINK))
+				sq_note(2, shrink, t, proc_avail, 0);
+			return;
+		}
+		if (v->free_pages < SQ_FREE_FLOOR_PAGES && sq_n > 0) {
+			if (sq_drop_oldest(1))
+				sq_note(2, "free-floor", t, proc_avail, 0);
+		}
+	}
+	if (sq_n > sq_cap &&
+	    (sq_n >= sq_alloc_cap || v->free_pages <= SQ_FREE_GOAL_PAGES)) {
+		if (sq_drop_oldest(sq_n - sq_cap))
+			sq_note(2, "rotate-trim", t, proc_avail, 0);
+	}
+	const char *block = sq_grow_blocker(v, proc_avail);
+	if (block) {
+		if (strcmp(block, "sample-budget") != 0 &&
+		    strcmp(block, "free-goal") != 0)
+			sq_note(0, block, t, proc_avail, 0);
+		return;
+	}
+	if (sq_append_chunk()) {
+		if (sq_grow_budget > 0)
+			sq_grow_budget--;
+		sq_note(1, sq_n > sq_cap ? "rotate" : "free-high", t, proc_avail, 0);
 	}
 }
 
@@ -579,15 +1095,43 @@ static void squeeze_hold(void)
 static void squeeze_release(void)
 {
 	sustain_stop = 1;
+	sq_sustain_on = 0;
 	if (sustain_live)
 		pthread_join(sustain_tid, NULL);
 	sustain_live = 0;
-	for (int i = 0; i < sq_n; i++)
-		munmap(sq[i], SQ_CHUNK);
-	sq_n = 0;
-	free(sq);
+	if (sq) {
+		for (int i = 0; i < sq_n; i++)
+			if (sq[i])
+				munmap(sq[i], SQ_CHUNK);
+		free(sq);
+	}
 	sq = NULL;
+	sq_n = 0;
 	sq_cap = 0;
+	sq_alloc_cap = 0;
+	sq_mem_pages = 0;
+	sq_avail_floor_pages = 0;
+	sq_base_comp_pages = 0;
+	sq_base_uncomp_pages = 0;
+	sq_comp_grow_pages = 0;
+	sq_comp_shrink_pages = 0;
+	sq_comp_emergency_pages = 0;
+	sq_uncomp_grow_pages = 0;
+	sq_uncomp_shrink_pages = 0;
+	sq_uncomp_emergency_pages = 0;
+	sq_vm_valid = 0;
+	sq_vm_warned = 0;
+	sq_sample_gen = 0;
+	sq_budget_gen = 0;
+	sq_grow_budget = 0;
+	sq_drop_gen = 0;
+	sq_last_sample = 0;
+	sq_last_note_time = 0;
+	sq_last_note_code = -1;
+	if (sq_host) {
+		mach_port_deallocate(mach_task_self(), sq_host);
+		sq_host = MACH_PORT_NULL;
+	}
 }
 
 /* ----------------------------------------------------- recognize, vote */
